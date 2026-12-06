@@ -167,14 +167,31 @@ impl FromRequest for Bytes {
         // allow both Config and Data<Config>
         let cfg = PayloadConfig::from_req(req);
 
-        if let Err(err) = cfg.check_mimetype(req) {
-            return Either::right(ready(Err(err)));
-        }
-
-        Either::left(BytesExtractFut {
-            body_fut: HttpMessageBody::new(req, payload).limit(cfg.limit),
-        })
+        bytes_extract_with_limit(req, payload, cfg.limit)
     }
+}
+
+/// Builds the extraction future for the [`Bytes`] extractor, using `limit` as the maximum accepted
+/// payload size.
+///
+/// Used by composite extractors like [`crate::web::Either`] that must buffer the whole payload
+/// before trying each branch, allowing the buffer limit to reflect the limits of the branches
+/// instead of the [`PayloadConfig`] default.
+#[expect(deprecated, reason = "preserve the public ready future type")]
+pub(crate) fn bytes_extract_with_limit(
+    req: &HttpRequest,
+    payload: &mut dev::Payload,
+    limit: usize,
+) -> Either<BytesExtractFut, Ready<Result<Bytes, Error>>> {
+    let cfg = PayloadConfig::from_req(req);
+
+    if let Err(err) = cfg.check_mimetype(req) {
+        return Either::right(ready(Err(err)));
+    }
+
+    Either::left(BytesExtractFut {
+        body_fut: HttpMessageBody::new(req, payload).limit(limit),
+    })
 }
 
 /// Future for `Bytes` extractor.
@@ -301,7 +318,12 @@ impl PayloadConfig {
         self
     }
 
-    fn check_mimetype(&self, req: &HttpRequest) -> Result<(), Error> {
+    /// The configured maximum payload size in bytes.
+    pub(crate) fn limit_value(&self) -> usize {
+        self.limit
+    }
+
+    pub(crate) fn check_mimetype(&self, req: &HttpRequest) -> Result<(), Error> {
         // check content-type
         if let Some(ref mt) = self.mimetype {
             match req.mime_type() {
@@ -331,7 +353,7 @@ impl PayloadConfig {
     }
 }
 
-const DEFAULT_CONFIG_LIMIT: usize = 262_144; // 2^18 bytes (~256kB)
+pub(crate) const DEFAULT_CONFIG_LIMIT: usize = 262_144; // 2^18 bytes (~256kB)
 
 /// Allow shared refs used as defaults.
 const DEFAULT_CONFIG: PayloadConfig = PayloadConfig {
@@ -370,12 +392,10 @@ impl HttpMessageBody {
         if let Some(l) = req.headers().get(&header::CONTENT_LENGTH) {
             match l.to_str() {
                 Ok(s) => match s.parse::<usize>() {
-                    Ok(l) => {
-                        if l > DEFAULT_CONFIG_LIMIT {
-                            err = Some(PayloadError::Overflow);
-                        }
-                        length = Some(l)
-                    }
+                    // The length is only compared against the configured limit in [`Self::limit`],
+                    // which runs before the future is polled, so a constructor-time default limit
+                    // must not reject bodies here.
+                    Ok(l) => length = Some(l),
                     Err(_) => err = Some(PayloadError::UnknownLength),
                 },
                 Err(_) => err = Some(PayloadError::UnknownLength),
@@ -404,13 +424,16 @@ impl HttpMessageBody {
 
     /// Change max size of payload. By default max size is 256kB
     pub fn limit(mut self, limit: usize) -> Self {
-        if let Some(l) = self.length {
-            self.err = if l > limit {
+        if let Some(length) = self.length {
+            self.err = if length > limit {
                 Some(PayloadError::Overflow)
             } else {
-                None
+                // A larger limit clears any previously recorded overflow, while unrelated errors
+                // (e.g. an unparsable Content-Length header) are preserved.
+                self.err.filter(|err| !matches!(err, PayloadError::Overflow))
             };
         }
+
         self.limit = limit;
 
         #[cfg(feature = "__compress")]
@@ -634,11 +657,25 @@ mod tests {
             .insert_header((header::CONTENT_LENGTH, "1000000"))
             .to_srv_request()
             .into_parts();
-        let res = HttpMessageBody::new(&req, &mut pl).await;
+        // The constructor records the declared length without applying the default limit; the
+        // overflow decision is made by `limit()`, which runs with the extractor's configured
+        // limit before the body is read.
+        let res = HttpMessageBody::new(&req, &mut pl)
+            .limit(DEFAULT_CONFIG_LIMIT)
+            .await;
         match res.err().unwrap() {
             PayloadError::Overflow => {}
             _ => unreachable!("error"),
         }
+
+        // Raising the limit clears the recorded overflow instead of leaving a stale one behind.
+        let (req, mut pl) = TestRequest::default()
+            .insert_header((header::CONTENT_LENGTH, "1000000"))
+            .set_payload(Bytes::from(vec![b'x'; 1_000_000]))
+            .to_srv_request()
+            .into_parts();
+        let res = HttpMessageBody::new(&req, &mut pl).limit(2_000_000).await;
+        assert_eq!(res.ok().unwrap().len(), 1_000_000);
 
         let (req, mut pl) = TestRequest::default()
             .set_payload(Bytes::from_static(b"test"))

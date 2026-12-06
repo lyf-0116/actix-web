@@ -214,6 +214,11 @@ impl FormConfig {
         self
     }
 
+    /// The configured maximum payload size in bytes.
+    pub(crate) fn limit_value(&self) -> usize {
+        self.limit
+    }
+
     /// Set custom error handler
     pub fn error_handler<F>(mut self, f: F) -> Self
     where
@@ -233,7 +238,7 @@ impl FormConfig {
     }
 }
 
-const DEFAULT_LIMIT: usize = 32_768; // 32 KiB
+pub(crate) const DEFAULT_LIMIT: usize = 32_768; // 32 KiB
 
 /// Allow shared refs used as default.
 const DEFAULT_CONFIG: FormConfig = FormConfig {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix `Either` extractor rejecting bodies larger than the 256 KiB `PayloadConfig` default before either branch is tried. Pre-buffering now uses the largest of the effective `JsonConfig`, `FormConfig`, and `PayloadConfig` limits, while each branch still enforces its own limit and decompressed payloads remain bounded.
+- Stop pre-judging request bodies against the 256 KiB `PayloadConfig` default inside `HttpMessageBody::new` based on `Content-Length`. The size decision is now made solely by `HttpMessageBody::limit` using the extractor's configured limit, and raising the limit clears a previously recorded overflow.
+
 ## 4.21.0
 
 - Add the `cookies-0_18` crate feature, disabled by default.

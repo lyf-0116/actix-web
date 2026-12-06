@@ -14,6 +14,13 @@ use pin_project_lite::pin_project;
 use crate::{
     body::EitherBody,
     dev,
+    types::{
+        form::{FormConfig, DEFAULT_LIMIT as FORM_DEFAULT_LIMIT},
+        json::{JsonConfig, DEFAULT_LIMIT as JSON_DEFAULT_LIMIT},
+        payload::{
+            bytes_extract_with_limit, PayloadConfig, DEFAULT_CONFIG_LIMIT as PAYLOAD_DEFAULT_LIMIT,
+        },
+    },
     web::{Form, Json},
     Error, FromRequest, HttpRequest, HttpResponse, Responder,
 };
@@ -25,7 +32,11 @@ use crate::{
 /// "polymorphic payloads" where, for example, a form might be JSON or URL-encoded.
 ///
 /// It is important to note that this extractor, by necessity, buffers the entire request payload
-/// as part of its implementation. Though, it does respect any `PayloadConfig` maximum size limits.
+/// as part of its implementation. The buffer is bounded by the largest limit configured for the
+/// branches it has to try. The `JsonConfig`, `FormConfig`, and `PayloadConfig` limits are all
+/// considered, including their built-in defaults, so a body that fits at least one branch is not
+/// rejected by pre-buffering before extraction starts. Each branch still enforces its own,
+/// potentially tighter, limit while parsing the buffered body.
 ///
 /// ```
 /// use actix_web::{post, web, Either};
@@ -176,10 +187,39 @@ where
         EitherExtractFut {
             req: req.clone(),
             state: EitherExtractState::Bytes {
-                bytes: Bytes::from_request(req, payload),
+                bytes: bytes_extract_with_limit(req, payload, buffering_limit(req)),
             },
         }
     }
+}
+
+/// Calculates the maximum payload size that may need to be buffered before either branch can be
+/// tried.
+///
+/// The whole body has to be read once, up-front, so that it can be fed to each branch in turn.
+/// Using the largest of the relevant configured limits ensures the pre-buffering never rejects a
+/// body that one of the branches would have accepted. The branches still enforce their own,
+/// potentially tighter, limits when they parse the buffered bytes.
+fn buffering_limit(req: &HttpRequest) -> usize {
+    fn configured_limit<C: 'static>(
+        req: &HttpRequest,
+        default_limit: usize,
+        limit_value: impl FnOnce(&C) -> usize,
+    ) -> usize {
+        req.app_data::<C>()
+            .or_else(|| req.app_data::<crate::web::Data<C>>().map(|data| data.as_ref()))
+            .map(limit_value)
+            .unwrap_or(default_limit)
+    }
+
+    [
+        configured_limit::<JsonConfig>(req, JSON_DEFAULT_LIMIT, JsonConfig::limit_value),
+        configured_limit::<FormConfig>(req, FORM_DEFAULT_LIMIT, FormConfig::limit_value),
+        configured_limit::<PayloadConfig>(req, PAYLOAD_DEFAULT_LIMIT, PayloadConfig::limit_value),
+    ]
+    .into_iter()
+    .max()
+    .unwrap()
 }
 
 pin_project! {
@@ -281,7 +321,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::*;
-    use crate::test::TestRequest;
+    use crate::{http::StatusCode, test::TestRequest};
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct TestForm {
@@ -350,5 +390,161 @@ mod tests {
                 .unwrap_right()
                 .into_inner();
         assert_eq!(&form.hello, "world");
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn test_either_allows_body_larger_than_payload_default_limit() {
+        // 800 KiB exceeds the 256 KiB `PayloadConfig` default used for pre-buffering, but fits
+        // the 2 MiB JSON limit of the primary branch.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "hello": "x".repeat(800 * 1024)
+        }))
+        .unwrap();
+        assert!(body.len() > 256 * 1024);
+
+        let (req, mut pl) = TestRequest::default()
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(Bytes::from(body))
+            .to_http_parts();
+
+        let form = Either::<Json<TestForm>, Form<TestForm>>::from_request(&req, &mut pl)
+            .await
+            .unwrap()
+            .unwrap_left()
+            .into_inner();
+        assert_eq!(form.hello.len(), 800 * 1024);
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn test_either_rejects_body_exceeding_all_branch_limits() {
+        let body = vec![b'a'; 256 * 1024 + 1];
+
+        let (req, mut pl) = TestRequest::default()
+            .insert_header(("Content-Type", "application/json"))
+            .app_data(JsonConfig::default().limit(128 * 1024))
+            .app_data(FormConfig::default().limit(128 * 1024))
+            .app_data(PayloadConfig::default().limit(64 * 1024))
+            .set_payload(Bytes::from(body))
+            .to_http_parts();
+
+        let err = Either::<Json<TestForm>, Form<TestForm>>::from_request(&req, &mut pl)
+            .await
+            .err()
+            .unwrap();
+
+        match err {
+            EitherExtractError::Bytes(err) => assert_eq!(
+                err.as_response_error().status_code(),
+                StatusCode::PAYLOAD_TOO_LARGE
+            ),
+            EitherExtractError::Extract(..) => panic!("buffering should fail with a 413"),
+        }
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn test_either_buffering_uses_max_configured_branch_limit() {
+        // A body between the two branch limits must still be buffered so both branches get a
+        // chance to reject it based on parsing rather than an early size error.
+        let body = vec![b'x'; 200 * 1024];
+
+        let (req, mut pl) = TestRequest::default()
+            .insert_header(("Content-Type", "application/json"))
+            .app_data(JsonConfig::default().limit(256 * 1024))
+            .app_data(FormConfig::default().limit(64 * 1024))
+            .set_payload(Bytes::from(body))
+            .to_http_parts();
+
+        let err = Either::<Json<TestForm>, Form<TestForm>>::from_request(&req, &mut pl)
+            .await
+            .err()
+            .unwrap();
+
+        assert!(matches!(err, EitherExtractError::Extract(..)));
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn test_either_branch_still_enforces_its_own_tighter_limit() {
+        // Buffering accepts up to the largest branch limit, but a branch whose own limit is
+        // exceeded must surface its extraction error rather than silently accepting the body.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "hello": "x".repeat(100 * 1024)
+        }))
+        .unwrap();
+
+        let (req, mut pl) = TestRequest::default()
+            .insert_header(("Content-Type", "application/json"))
+            .app_data(JsonConfig::default().limit(64 * 1024))
+            .app_data(FormConfig::default().limit(128 * 1024))
+            .set_payload(Bytes::from(body))
+            .to_http_parts();
+
+        let err = Either::<Json<TestForm>, Form<TestForm>>::from_request(&req, &mut pl)
+            .await
+            .err()
+            .unwrap();
+
+        match err {
+            EitherExtractError::Extract(json_err, _) => assert_eq!(
+                json_err.as_response_error().status_code(),
+                StatusCode::PAYLOAD_TOO_LARGE
+            ),
+            EitherExtractError::Bytes(..) => panic!("body fits the buffer; branch limits apply"),
+        }
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn test_either_content_type_mismatch_still_falls_back() {
+        // A small form body with a media type the primary JSON branch rejects must fall through
+        // to the form branch instead of being confused with a size error.
+        let (req, mut pl) = TestRequest::default()
+            .set_form(TestForm {
+                hello: "world".to_owned(),
+            })
+            .to_http_parts();
+
+        let form = Either::<Json<TestForm>, Form<TestForm>>::from_request(&req, &mut pl)
+            .await
+            .unwrap()
+            .unwrap_right()
+            .into_inner();
+        assert_eq!(&form.hello, "world");
+    }
+
+    #[cfg(feature = "__compress")]
+    #[tokio::test(flavor = "local")]
+    async fn test_either_decompressed_body_is_still_size_bounded() {
+        use std::io::Write;
+
+        use flate2::{write::GzEncoder, Compression};
+
+        // A small compressed payload that expands well past every configured branch limit. The
+        // decompression layer must enforce the buffering limit so raising the pre-buffer cap does
+        // not allow a compression bomb to be fully buffered.
+        let decoded = vec![b'x'; 512 * 1024];
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&decoded).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < decoded.len());
+
+        let (req, mut pl) = TestRequest::default()
+            .insert_header(("Content-Type", "application/json"))
+            .insert_header(("Content-Encoding", "gzip"))
+            .app_data(JsonConfig::default().limit(128 * 1024))
+            .app_data(FormConfig::default().limit(128 * 1024))
+            .set_payload(Bytes::from(compressed))
+            .to_http_parts();
+
+        let err = Either::<Json<TestForm>, Form<TestForm>>::from_request(&req, &mut pl)
+            .await
+            .err()
+            .unwrap();
+
+        match err {
+            EitherExtractError::Bytes(err) => assert_eq!(
+                err.as_response_error().status_code(),
+                StatusCode::PAYLOAD_TOO_LARGE
+            ),
+            EitherExtractError::Extract(..) => panic!("decompressed body should hit the 413 limit"),
+        }
     }
 }

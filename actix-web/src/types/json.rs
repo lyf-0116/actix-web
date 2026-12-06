@@ -224,6 +224,11 @@ impl JsonConfig {
         self
     }
 
+    /// The configured maximum payload size in bytes.
+    pub(crate) fn limit_value(&self) -> usize {
+        self.limit
+    }
+
     /// Set custom error handler.
     pub fn error_handler<F>(mut self, f: F) -> Self
     where
@@ -257,7 +262,7 @@ impl JsonConfig {
     }
 }
 
-const DEFAULT_LIMIT: usize = 2_097_152; // 2 mb
+pub(crate) const DEFAULT_LIMIT: usize = 2_097_152; // 2 mb
 
 /// Allow shared refs used as default.
 const DEFAULT_CONFIG: JsonConfig = JsonConfig {
