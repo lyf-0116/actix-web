@@ -263,7 +263,7 @@ pub use self::{
     from_fn::{from_fn, Next},
     identity::Identity,
     logger::Logger,
-    normalize::{NormalizePath, TrailingSlash},
+    normalize::{NormalizePath, OriginalPath, TrailingSlash},
 };
 
 #[cfg(test)]

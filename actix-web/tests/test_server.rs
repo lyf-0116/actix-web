@@ -16,8 +16,8 @@ use actix_web::{
     cookie::Cookie,
     error::{InternalError, UrlencodedError},
     http::{header, StatusCode},
-    middleware::{Compress, NormalizePath, TrailingSlash},
-    web, App, Error, HttpResponse, ResponseError,
+    middleware::{Compress, NormalizePath, OriginalPath, TrailingSlash},
+    web, App, Error, HttpMessage, HttpResponse, ResponseError,
 };
 use bytes::Bytes;
 use futures_core::ready;
@@ -846,6 +846,48 @@ async fn test_normalize() {
     });
 
     let res = srv.get("/one/").send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    srv.stop().await
+}
+
+#[tokio::test(flavor = "local")]
+async fn test_normalize_is_global_and_preserves_original_path() {
+    // App-level (not scope-level) normalization: every prefix must behave identically.
+    let srv = actix_test::start_with(actix_test::config().h1(), || {
+        App::new()
+            .wrap(NormalizePath::new(TrailingSlash::Trim))
+            .service(web::resource("/api/orders").to(
+                |req: actix_web::HttpRequest| {
+                    let original = req
+                        .extensions()
+                        .get::<OriginalPath>()
+                        .map(|p| p.as_str().to_owned());
+                    async move {
+                        // Handler/audit see the canonical path; client spelling is recoverable.
+                        assert_eq!(req.path(), "/api/orders");
+                        HttpResponse::Ok().body(original.unwrap_or_default())
+                    }
+                },
+            ))
+            .service(web::resource("/api/items").to(HttpResponse::Ok))
+    });
+
+    // Same route reached through several raw spellings over a real socket.
+    for uri in [
+        "/api//orders",
+        "//api//orders////",
+        "/api/orders/?sig=xyz",
+        "//api//orders?sig=xyz",
+    ] {
+        let mut res = srv.get(uri).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "failed uri: {uri}");
+        let body = res.body().await.unwrap();
+        assert_eq!(body, Bytes::from(uri), "original path mismatch for {uri}");
+    }
+
+    // A different prefix is normalized too (no prefix-only behavior).
+    let res = srv.get("//api//items//").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
     srv.stop().await

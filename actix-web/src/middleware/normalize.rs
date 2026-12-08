@@ -1,15 +1,13 @@
 //! For middleware documentation, see [`NormalizePath`].
 
 use actix_http::uri::{PathAndQuery, Uri};
+use actix_http::HttpMessage;
 use actix_router::Url;
 use actix_service::{Service, Transform};
 #[expect(deprecated, reason = "preserve the public ready future type")]
 use actix_utils::future::{ready, Ready};
 use bytes::Bytes;
-#[cfg(feature = "unicode")]
-use regex::Regex;
-#[cfg(not(feature = "unicode"))]
-use regex_lite::Regex;
+use std::cell::RefCell;
 
 use crate::{
     service::{ServiceRequest, ServiceResponse},
@@ -36,6 +34,80 @@ fn build_byte_index_map(old_path: &str, new_path: &str) -> Vec<u16> {
     }
 
     map
+}
+
+/// Merges consecutive slashes into a single slash without allocating when nothing changes.
+///
+/// Returns a borrow of `path` when it already contains no consecutive slashes, otherwise an
+/// owned, normalized copy. Percent-encoded bytes and every non-slash byte are copied verbatim.
+fn merge_slashes(path: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = path.as_bytes();
+
+    let mut idx = 0;
+    while idx + 1 < bytes.len() {
+        if bytes[idx] == b'/' && bytes[idx + 1] == b'/' {
+            let mut normalized = String::with_capacity(path.len());
+            normalized.push_str(&path[..=idx]);
+
+            let mut rest = idx + 1;
+            while rest < bytes.len() {
+                if bytes[rest] == b'/' {
+                    // Drop every slash in this run; the preceding slash was already pushed.
+                    while rest < bytes.len() && bytes[rest] == b'/' {
+                        rest += 1;
+                    }
+                } else {
+                    let start = rest;
+                    while rest < bytes.len() && bytes[rest] != b'/' {
+                        rest += 1;
+                    }
+                    normalized.push_str(&path[start..rest]);
+
+                    if rest < bytes.len() {
+                        normalized.push('/');
+                        rest += 1;
+                    }
+                }
+            }
+
+            return std::borrow::Cow::Owned(normalized);
+        }
+
+        idx += 1;
+    }
+
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// The original, unmodified path-and-query of a request as received from the client.
+///
+/// [`NormalizePath`] rewrites the request URI so that routing, signature verification and audit
+/// logging all observe one canonical path. When normalization changes the path, the client's
+/// original path-and-query is preserved in the request's extensions under this type. It is only
+/// inserted when normalization actually changes the path, so already-canonical requests carry no
+/// extra state.
+///
+/// The contained string includes the path and, when present, the raw query string, matching what
+/// the client sent on the wire. Use [`OriginalPath::as_str`] or the
+/// [`Deref`](std::ops::Deref) implementation to read it.
+#[derive(Debug, Clone)]
+pub struct OriginalPath(pub String);
+
+impl OriginalPath {
+    /// Returns the original path-and-query exactly as received from the client.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for OriginalPath {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// Determines the behavior of the [`NormalizePath`] middleware.
@@ -150,7 +222,7 @@ where
     fn new_transform(&self, service: S) -> Self::Future {
         ready(Ok(NormalizePathNormalization {
             service,
-            merge_slash: Regex::new("//+").unwrap(),
+            scratch: RefCell::new(String::new()),
             trailing_slash_behavior: self.0,
         }))
     }
@@ -158,7 +230,7 @@ where
 
 pub struct NormalizePathNormalization<S> {
     service: S,
-    merge_slash: Regex,
+    scratch: RefCell<String>,
     trailing_slash_behavior: TrailingSlash,
 }
 
@@ -174,27 +246,37 @@ where
     actix_service::forward_ready!(service);
 
     fn call(&self, mut req: ServiceRequest) -> Self::Future {
-        let head = req.head_mut();
-
-        let original_path = head.uri.path();
+        // Borrowed for the whole function; the URI is only mutated later, after this is last used.
+        let original_path = req.head().uri.path();
 
         // An empty path here means that the URI has no valid path. We skip normalization in this
         // case, because adding a path can make the URI invalid
         if !original_path.is_empty() {
             // Either adds a string to the end (duplicates will be removed anyways) or trims all
             // slashes from the end
-            let path = match self.trailing_slash_behavior {
-                TrailingSlash::Always => format!("{}/", original_path),
-                TrailingSlash::MergeOnly => original_path.to_string(),
-                TrailingSlash::Trim => original_path.trim_end_matches('/').to_string(),
+            let trimmed: std::borrow::Cow<'_, str> = match self.trailing_slash_behavior {
+                TrailingSlash::Always => {
+                    if original_path.ends_with('/') {
+                        original_path.into()
+                    } else {
+                        let mut buf = self.scratch.borrow_mut();
+                        buf.clear();
+                        buf.reserve(original_path.len() + 1);
+                        buf.push_str(original_path);
+                        buf.push('/');
+                        std::borrow::Cow::Owned(buf.clone())
+                    }
+                }
+                TrailingSlash::MergeOnly => original_path.into(),
+                TrailingSlash::Trim => original_path.trim_end_matches('/').into(),
             };
 
             // normalize multiple /'s to one /
-            let path = self.merge_slash.replace_all(&path, "/");
+            let path = merge_slashes(&trimmed);
 
             // Ensure root paths are still resolvable. If resulting path is blank after previous
             // step it means the path was one or more slashes. Reduce to single slash.
-            let path = if path.is_empty() { "/" } else { path.as_ref() };
+            let path: &str = if path.is_empty() { "/" } else { path.as_ref() };
 
             // Check whether the path has been changed
             //
@@ -208,14 +290,32 @@ where
             // Both of the paths have the same length,
             // so the change can not be deduced from the length comparison
             if path != original_path {
+                // Preserve the client's wire path-and-query exactly once so signature verification
+                // and audit logging can correlate with the canonical path used for routing. An
+                // outer (e.g. App-level) NormalizePath wins when middleware is nested.
+                if !req.extensions().contains::<OriginalPath>() {
+                    if let Some(original) = req.head().uri.path_and_query() {
+                        req.extensions_mut()
+                            .insert(OriginalPath(original.as_str().to_owned()));
+                    }
+                }
+
                 let reindex = build_byte_index_map(original_path, path);
-                let mut parts = head.uri.clone().into_parts();
+                let mut parts = req.head().uri.clone().into_parts();
                 let query = parts.path_and_query.as_ref().and_then(|pq| pq.query());
 
-                let path = match query {
-                    Some(q) => Bytes::from(format!("{}?{}", path, q)),
-                    None => Bytes::copy_from_slice(path.as_bytes()),
+                let path_bytes = {
+                    let mut buf = self.scratch.borrow_mut();
+                    buf.clear();
+                    buf.reserve(path.len() + query.map(|q| q.len() + 1).unwrap_or(0));
+                    buf.push_str(path);
+                    if let Some(query) = query {
+                        buf.push('?');
+                        buf.push_str(query);
+                    }
+                    Bytes::copy_from_slice(buf.as_bytes())
                 };
+                let path = path_bytes;
                 parts.path_and_query = Some(PathAndQuery::from_maybe_shared(path).unwrap());
 
                 let uri = Uri::from_parts(parts).unwrap();
@@ -242,8 +342,28 @@ mod tests {
     use crate::{
         guard::fn_guard,
         test::{call_service, init_service, read_body, TestRequest},
-        web, App, HttpResponse,
+        web, App, HttpMessage, HttpResponse,
     };
+
+    #[test]
+    fn merge_slashes_collapses_runs() {
+        assert_eq!(merge_slashes("/v1/something"), "/v1/something");
+        assert_eq!(merge_slashes("/v1//something"), "/v1/something");
+        assert_eq!(merge_slashes("//v1////something"), "/v1/something");
+        assert_eq!(merge_slashes("///"), "/");
+        assert_eq!(merge_slashes("/a//b//c/"), "/a/b/c/");
+        assert_eq!(merge_slashes("/a%2F//b"), "/a%2F/b");
+
+        // No consecutive slashes => borrowed, zero-allocation fast path.
+        assert!(matches!(
+            merge_slashes("/v1/something"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            merge_slashes("/v1//x"),
+            std::borrow::Cow::Owned(_)
+        ));
+    }
 
     #[tokio::test(flavor = "local")]
     async fn test_wrap() {
@@ -553,5 +673,136 @@ mod tests {
         let req = TestRequest::with_uri("/v1/something/").to_srv_request();
         let res = normalize.call(req).await.unwrap();
         assert!(res.status().is_success());
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn original_path_is_preserved_and_canonical_path_used() {
+        let srv = |req: ServiceRequest| {
+            // Routing/verification/audit all observe the single canonical path.
+            assert_eq!(req.path(), "/v1/something");
+            assert_eq!(req.uri().path(), "/v1/something");
+
+            // The exact client wire value remains available for correlation.
+            let original = req.extensions().get::<OriginalPath>().cloned().unwrap();
+            assert_eq!(original.as_str(), "//v1//something////?sig=abc");
+            assert_eq!(&*original, "//v1//something////?sig=abc");
+
+            ready(Ok(req.into_response(HttpResponse::Ok().finish())))
+        };
+
+        let normalize = NormalizePath::trim()
+            .new_transform(srv.into_service())
+            .await
+            .unwrap();
+
+        let req = TestRequest::with_uri("//v1//something////?sig=abc").to_srv_request();
+        let res = normalize.call(req).await.unwrap();
+        assert!(res.status().is_success());
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn canonical_request_carries_no_original_path() {
+        let srv = |req: ServiceRequest| {
+            assert_eq!(req.path(), "/v1/something");
+            assert!(req.extensions().get::<OriginalPath>().is_none());
+            ready(Ok(req.into_response(HttpResponse::Ok().finish())))
+        };
+
+        let normalize = NormalizePath::trim()
+            .new_transform(srv.into_service())
+            .await
+            .unwrap();
+
+        let req = TestRequest::with_uri("/v1/something").to_srv_request();
+        let res = normalize.call(req).await.unwrap();
+        assert!(res.status().is_success());
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn nested_normalize_records_original_only_once() {
+        let app = init_service(
+            App::new()
+                .wrap(NormalizePath::trim())
+                .service(
+                    web::scope("/api")
+                        .wrap(NormalizePath::trim())
+                        .service(web::resource("/v1").to(
+                            |req: crate::HttpRequest| {
+                                let original =
+                                    req.extensions().get::<OriginalPath>().unwrap().clone();
+                                async move {
+                                    // Outer middleware saw the client path first and wins.
+                                    assert_eq!(original.as_str(), "/api//v1//");
+                                    HttpResponse::Ok()
+                                }
+                            },
+                        )),
+                ),
+        )
+        .await;
+
+        let req = TestRequest::with_uri("/api//v1//").to_request();
+        let res = call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn replay_2000_interleaved_paths_all_canonical_and_consistent() {
+        // Two routes, deliberately defined without trailing slashes (external shape unchanged).
+        let app = init_service(
+            App::new()
+                .wrap(NormalizePath::trim())
+                .service(
+                    web::service("/v1/orders")
+                        .finish(|req: ServiceRequest| ready(audit_ok(req, "/v1/orders"))),
+                )
+                .service(
+                    web::service("/v2/items")
+                        .finish(|req: ServiceRequest| ready(audit_ok(req, "/v2/items"))),
+                ),
+        )
+        .await;
+
+        // Several distinct client spellings that must all collapse onto one of the two routes.
+        let spellings = [
+            "/v1/orders",
+            "/v1/orders/",
+            "//v1//orders",
+            "/v1////orders//",
+            "//v1//orders////?sig=1",
+            "/v2/items",
+            "/v2/items/",
+            "//v2//items",
+            "/v2////items//",
+            "//v2//items////?sig=2",
+        ];
+
+        for i in 0..2000 {
+            let uri = spellings[i % spellings.len()];
+            let req = TestRequest::with_uri(uri).to_request();
+            let res = call_service(&app, req).await;
+            assert_eq!(res.status(), StatusCode::OK, "replay failed uri: {uri}");
+        }
+    }
+
+    // Mimics a downstream handler that verifies a signature against the path it sees and writes
+    // an audit record. Asserts routing, verification and audit all use the identical canonical
+    // path, while the client spelling is recoverable via `OriginalPath`.
+    fn audit_ok(
+        req: ServiceRequest,
+        expected_canonical: &'static str,
+    ) -> Result<ServiceResponse, Error> {
+        assert_eq!(req.path(), expected_canonical);
+        assert_eq!(req.uri().path(), expected_canonical);
+
+        // The audit record's path component must equal the canonical routing path even when a
+        // query string is present.
+        assert_eq!(
+            req.head().uri.path_and_query().unwrap().path(),
+            expected_canonical,
+            "audit path must be canonical too"
+        );
+
+        Ok(req.into_response(HttpResponse::Ok().finish()))
     }
 }
